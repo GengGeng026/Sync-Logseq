@@ -370,20 +370,30 @@ sync_repo() {
         log "⛔ 跳過超大檔案: $(printf '%s' "$large_files" | tr '\0' ' ')"
     fi
 
-    # 只有在有實際變更時才 commit 和 push
+    # 有暫存變更時先提交
     if ! git diff --cached --quiet; then
         if retry_with_cleanup "git commit -m 'Auto-sync: $(date '+%Y-%m-%d %H:%M:%S')'"; then
             log "📝 本地變更已提交"
-            # 先傳 LFS 物件，再傳提交（不強制推送）
-            retry_with_cleanup "timeout '$GIT_TIMEOUT' git lfs push origin '$BRANCH'" || log "⚠️ LFS push 失敗"
-            if retry_with_cleanup "timeout '$GIT_TIMEOUT' git push origin '$BRANCH'"; then
-                log "📤 成功推送至遠端"
-            else
-                log "⚠️ 推送失敗或超時（不強制推送）"
-            fi
+        else
+            log "⚠️ 本地變更提交失敗，保留工作區不動"
         fi
     else
-        log "ℹ️ 無本地變更，無需提交"
+        log "ℹ️ 無待提交變更"
+    fi
+
+    # 統一推送：不論本輪是否新提交，只要本地領先遠端就推送
+    # （涵蓋改動已在 merge 前提交、工作區乾淨、暫存區為空的情況）
+    local ahead_commits
+    ahead_commits=$(git rev-list --count "origin/$BRANCH..HEAD" 2>/dev/null || echo 0)
+    if [ "$ahead_commits" -gt 0 ]; then
+        retry_with_cleanup "timeout '$GIT_TIMEOUT' git lfs push origin '$BRANCH'" || log "⚠️ LFS push 失敗"
+        if retry_with_cleanup "timeout '$GIT_TIMEOUT' git push origin '$BRANCH'"; then
+            log "📤 已推送 $ahead_commits 個提交至遠端"
+        else
+            log "⚠️ 推送失敗或超時（不強制推送）"
+        fi
+    else
+        log "ℹ️ 本地與遠端一致，無需推送"
     fi
 
     touch "$LAST_SYNC_TS"
