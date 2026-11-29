@@ -75,6 +75,11 @@ cleanup_stale_rebase() {
     fi
 }
 
+# 是否處於「尚未完成的合併」狀態（MERGE_HEAD 存在）
+merge_in_progress() {
+    [ -f "$REPO_DIR/.git/MERGE_HEAD" ]
+}
+
 # 智能重試機制：只把「本次指令」的輸出拿來判斷是否為 index.lock，避免被歷史日誌誤導
 retry_with_cleanup() {
     local cmd="$1"
@@ -84,8 +89,9 @@ retry_with_cleanup() {
 
     while [ $retry_count -lt $max_retries ]; do
         out=$(eval "$cmd" 2>&1)
+        local rc=$?
         echo "$out" >> "$LOG_FILE"
-        if [ $? -eq 0 ]; then
+        if [ "$rc" -eq 0 ]; then
             return 0
         fi
 
@@ -227,6 +233,61 @@ sync_repo() {
     # 清理可能存在的舊 lock（在任何 Git 操作前）
     cleanup_git_lock
     cleanup_stale_rebase
+
+    # ---- 分支 A：處於未完成的合併，只做衝突收尾，不重複 checkout / fetch / merge ----
+    if merge_in_progress; then
+        log "⚠️ 偵測到未完成的合併（MERGE_HEAD 存在），跳過重複 checkout/merge，僅處理衝突收尾"
+
+        if ! stage_resolved_conflicts; then
+            touch "$LAST_SYNC_TS"
+            return 0
+        fi
+
+        # 衝突標記已清空：先做靜置檢查，避免編輯中途搶提交
+        local newest_mtime now quiet_age
+        newest_mtime=$(git ls-files -m -o --exclude-standard -z | xargs -0 stat -f %m 2>/dev/null | sort -n | tail -1)
+        if [ -n "$newest_mtime" ]; then
+            now=$(date +%s)
+            quiet_age=$((now - newest_mtime))
+            if [ "$quiet_age" -lt "$QUIET_GAP" ]; then
+                log "⏳ 衝突檔案仍在編輯中 (${quiet_age}s < ${QUIET_GAP}s)，靜置後下一輪收尾"
+                touch "$LAST_SYNC_TS"
+                return 0
+            fi
+        fi
+
+        retry_with_cleanup "git add -A"
+
+        local large_files
+        large_files=$(list_large_files)
+        if [ -n "$large_files" ]; then
+            printf '%s' "$large_files" | xargs -0 -I{} git reset -q HEAD -- "{}"
+            log "⛔ 跳過超大檔案: $(printf '%s' "$large_files" | tr '\0' ' ')"
+        fi
+
+        if ! git diff --cached --quiet; then
+            # --no-edit 收尾本次 merge，保留 merge 提交訊息
+            if retry_with_cleanup "git commit --no-edit"; then
+                log "📝 衝突已解決，合併提交完成"
+                retry_with_cleanup "timeout '$GIT_TIMEOUT' git lfs push origin '$BRANCH'" || log "⚠️ LFS push 失敗"
+                if retry_with_cleanup "timeout '$GIT_TIMEOUT' git push origin '$BRANCH'"; then
+                    log "📤 成功推送至遠端"
+                else
+                    log "⚠️ 推送失敗或超時（不強制推送）"
+                fi
+            else
+                log "⚠️ 合併收尾提交失敗，保留工作區不動"
+                touch "$LAST_SYNC_TS"
+                return 0
+            fi
+        else
+            log "ℹ️ 衝突已解決但暫存區無內容，無需收尾提交"
+        fi
+
+        touch "$LAST_SYNC_TS"
+        log "✅ [核心同步] 完成"
+        return 0
+    fi
 
     # 使用智能重試機制執行 checkout
     if ! retry_with_cleanup "git checkout '$BRANCH'"; then
