@@ -143,20 +143,67 @@ list_large_files() {
     done
 }
 
+# 判斷單一檔案正文是否仍含衝突標記（<<<<<<< / ======= / >>>>>>>，行首可帶縮排）
+# 注意：必須三種標記都查；只查首尾會漏掉中間的 =======
+file_has_conflict_marker() {
+    local f="$1"
+    [ -f "$f" ] || return 1
+    grep -qE '^[[:space:]]*(<{7}|>{7})[[:space:]]' "$f" && return 0
+    grep -qE '^[[:space:]]*={7}[[:space:]]*$' "$f" && return 0
+    return 1
+}
+
+# 列出正文仍帶衝突標記的檔案
+# 候選來源必須涵蓋四種狀態：git 未合併(U)、工作區已修改、未追蹤、已暫存相對 HEAD 有差異
+# 否則衝突檔一旦被 git add 暫存，會同時從 -m/-o 與 U 狀態消失，造成誤判「已解決」
+list_conflict_marker_files() {
+    local f
+    {
+        git diff --name-only --diff-filter=U
+        git ls-files -m
+        git ls-files -o --exclude-standard
+        git diff --cached --name-only
+    } | sort -u | while IFS= read -r f; do
+        [ -z "$f" ] && continue
+        if file_has_conflict_marker "$f"; then
+            printf '%s\0' "$f"
+        fi
+    done
+}
+
+# 提交前防線：只要還有檔案帶衝突標記，就禁止自動 add / commit / 收尾
+# 返回 0=乾淨可提交；1=仍有標記，本輪暫停
+guard_no_conflict_markers() {
+    local marked
+    marked=$(list_conflict_marker_files)
+    if [ -n "$marked" ]; then
+        log "⛔ 檔案仍含衝突標記，本輪禁止自動暫存/提交，等待手動解決: $(printf '%s' "$marked" | tr '\0' ' ')"
+        return 1
+    fi
+    return 0
+}
+
 # 衝突檢查：標記已被清空的文件自動暫存；仍含衝突標記則返回 1，要求暫停
-# 用戶只需在編輯器裡刪掉衝突標記並保存，無需手動 git add
+# 同時參考 git 未合併狀態（diff-filter=U）與正文標記掃描，避免檔案被暫存後 U 狀態消失而誤判已解決
 stage_resolved_conflicts() {
     local f remaining
     remaining=""
+
+    # 1) git 標記為未合併（U）的檔案：標記清空才暫存，否則列入未解決
     while IFS= read -r -d '' f; do
-        if [ -f "$f" ] && grep -qE '^(<{7}|>{7})[[:space:]]' "$f"; then
+        if file_has_conflict_marker "$f"; then
             remaining="$remaining $f"
         else
             git add -- "$f" 2>/dev/null && log "✅ 衝突標記已清除，自動暫存: $f"
         fi
     done < <(git diff --name-only --diff-filter=U -z)
 
-    if [ -n "$(git diff --name-only --diff-filter=U)" ]; then
+    # 2) 其他任何狀態（已修改/未追蹤/已暫存）正文帶標記，同樣列為未解決（不暫存）
+    while IFS= read -r -d '' f; do
+        case " $remaining " in *" $f "*) ;; *) remaining="$remaining $f";; esac
+    done < <(list_conflict_marker_files)
+
+    if [ -n "$remaining" ]; then
         log "⛔ 仍有未解決衝突:${remaining}，暫停自動同步，等待手動修復"
         return 1
     fi
@@ -183,6 +230,11 @@ commit_settled_changes() {
         fi
     fi
 
+    # 提交前防線：帶衝突標記的檔案一律不暫存、不提交，避免殘留標記被固化進歷史
+    if ! guard_no_conflict_markers; then
+        return 1
+    fi
+
     retry_with_cleanup "git add -A"
 
     # 檢查並取消暫存過大的檔案
@@ -201,6 +253,23 @@ commit_settled_changes() {
         fi
     fi
     return 0
+}
+
+# 推送兜底：只要本地已有領先提交（且工作區未帶衝突標記），就推送
+# 抽成獨立函數，供正常結尾與 merge 失敗暫停前共用，避免已提交內容卡住推不上去
+push_ahead_commits() {
+    local ahead_commits
+    ahead_commits=$(git rev-list --count "origin/$BRANCH..HEAD" 2>/dev/null || echo 0)
+    if [ "$ahead_commits" -gt 0 ]; then
+        retry_with_cleanup "timeout '$GIT_TIMEOUT' git lfs push origin '$BRANCH'" || log "⚠️ LFS push 失敗"
+        if retry_with_cleanup "timeout '$GIT_TIMEOUT' git push origin '$BRANCH'"; then
+            log "📤 已推送 $ahead_commits 個提交至遠端"
+        else
+            log "⚠️ 推送失敗或超時（不強制推送）"
+        fi
+    else
+        log "ℹ️ 本地與遠端一致，無需推送"
+    fi
 }
 
 # 核心同步函數
@@ -254,6 +323,12 @@ sync_repo() {
                 touch "$LAST_SYNC_TS"
                 return 0
             fi
+        fi
+
+        # 收尾前防線：仍帶標記就不收尾提交，保留現狀等待手動解決
+        if ! guard_no_conflict_markers; then
+            touch "$LAST_SYNC_TS"
+            return 0
         fi
 
         retry_with_cleanup "git add -A"
@@ -326,13 +401,15 @@ sync_repo() {
             # 合併成功後拉取 LFS 物件
             retry_with_cleanup "timeout '$GIT_TIMEOUT' git lfs pull origin '$BRANCH'" || log "⚠️ LFS pull 失敗，保留本地狀態"
         else
-            # 區分「衝突」與「其他失敗」：衝突保留標記供手動解，其餘保留工作區不動（不 reset、不強推）
-            if [ -n "$(git diff --name-only --diff-filter=U)" ]; then
-                log "⚠️ 合併發生衝突，衝突標記已保留；請在 Logseq 中逐段解決並儲存，解決前暫停自動提交與推送"
+            # 區分「衝突」與「其他失敗」：同時看 U 狀態與正文標記，避免暫存後 U 消失誤判
+            if [ -n "$(git diff --name-only --diff-filter=U)" ] || [ -n "$(list_conflict_marker_files)" ]; then
+                log "⚠️ 合併發生衝突，衝突標記已保留；請在 Logseq 中逐段解決並儲存，解決前暫停自動提交"
             else
                 log "⚠️ 拉取或合併失敗，保留本地工作區不動（不 reset、不強推）；本地未提交改動待靜置後下一輪重試"
             fi
             cleanup_stale_rebase
+            # 兜底：把本地已有的乾淨領先提交先推上去，避免再次卡死推送
+            push_ahead_commits
             touch "$LAST_SYNC_TS"
             return 0
         fi
@@ -359,6 +436,12 @@ sync_repo() {
         fi
     fi
 
+    # 提交前防線：帶標記不暫存、不提交
+    if ! guard_no_conflict_markers; then
+        touch "$LAST_SYNC_TS"
+        return 0
+    fi
+
     # 使用重試機制執行 add
     retry_with_cleanup "git add -A"
 
@@ -382,19 +465,7 @@ sync_repo() {
     fi
 
     # 統一推送：不論本輪是否新提交，只要本地領先遠端就推送
-    # （涵蓋改動已在 merge 前提交、工作區乾淨、暫存區為空的情況）
-    local ahead_commits
-    ahead_commits=$(git rev-list --count "origin/$BRANCH..HEAD" 2>/dev/null || echo 0)
-    if [ "$ahead_commits" -gt 0 ]; then
-        retry_with_cleanup "timeout '$GIT_TIMEOUT' git lfs push origin '$BRANCH'" || log "⚠️ LFS push 失敗"
-        if retry_with_cleanup "timeout '$GIT_TIMEOUT' git push origin '$BRANCH'"; then
-            log "📤 已推送 $ahead_commits 個提交至遠端"
-        else
-            log "⚠️ 推送失敗或超時（不強制推送）"
-        fi
-    else
-        log "ℹ️ 本地與遠端一致，無需推送"
-    fi
+    push_ahead_commits
 
     touch "$LAST_SYNC_TS"
     log "✅ [核心同步] 完成"
