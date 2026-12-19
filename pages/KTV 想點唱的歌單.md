@@ -50,7 +50,7 @@
 	- 《  》by
 	  logseq.order-list-type:: number
 - [[日文]][[曲目]]
-	- 《 [[悪魔の子 （惡魔之子）]] 》｜ 動漫【 [[進擊的巨人]] 】[[S2]] [[Part 2]] [[ED]]  by  [[Ai Higuchi]]
+	- 《 [[悪魔の子 （惡魔之子）]] 》｜ 動漫【 [[《 Attack of Titans 進擊的巨人 》]] 】[[S2]] [[Part 2]] [[ED]]  by  [[Ai Higuchi]]
 	  logseq.order-list-type:: number
 	- 《 [[No Man's World]] 》｜ 動漫【 [[《 Dr.STONE 》]] 】 [[S4]] [[ED2]]  by  [[音羽 Otoha]]
 	  logseq.order-list-type:: number
